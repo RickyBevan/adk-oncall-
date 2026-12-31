@@ -4,8 +4,9 @@ Usage:
     python triage.py            # triage up to 15 untriaged open issues
     python triage.py --limit 5  # smaller batch
     python triage.py --show     # just show the saved ranking
+    python triage.py --recheck  # refresh PR status of triaged issues (no Gemini)
 """
-import argparse, json, os, sqlite3, sys, time
+import argparse, json, os, re, sqlite3, sys, time, urllib.parse
 from datetime import datetime, timezone
 
 from watcher import API, DB, ME, REPO, init_db, load_env, request
@@ -40,15 +41,33 @@ def init_triage(db):
         has_pr INTEGER, pr_refs TEXT, triaged_at TEXT)""")
 
 
-def linked_prs(number):
-    data, _ = request(f"{API}/repos/{REPO}/issues/{number}/timeline?per_page=100")
-    refs = []
-    for ev in data:
+def find_prs(number):
+    """Return PRs that reference this issue: list of (pr_number, 'open'|'merged'|'closed')."""
+    found = {}
+    pat = re.compile(rf"(?<![\w/]){'#'}{number}\b|issues/{number}\b")
+    q = urllib.parse.quote(f"repo:{REPO} is:pr {number}")
+    data, _ = request(f"{API}/search/issues?q={q}&per_page=30")
+    for pr in data.get("items", []):
+        text = f"{pr.get('title','')}\n{pr.get('body') or ''}"
+        if pat.search(text):
+            if pr["state"] == "open":
+                st = "open"
+            else:
+                st = "merged" if (pr.get("pull_request") or {}).get("merged_at") else "closed"
+            found[pr["number"]] = st
+    tl, _ = request(f"{API}/repos/{REPO}/issues/{number}/timeline?per_page=100")
+    for ev in tl:
         if ev.get("event") == "cross-referenced":
             src = (ev.get("source") or {}).get("issue") or {}
-            if "pull_request" in src and src.get("state") == "open":
-                refs.append(f"#{src['number']}")
-    return refs
+            if "pull_request" in src and src["number"] not in found:
+                st = "open" if src.get("state") == "open" else (
+                    "merged" if (src.get("pull_request") or {}).get("merged_at") else "closed")
+                found[src["number"]] = st
+    return sorted(found.items())
+
+
+def pr_text(refs):
+    return ", ".join(f"#{n} {st}" for n, st in refs)
 
 
 def ask_gemini(client, issue, body):
@@ -65,29 +84,54 @@ def ask_gemini(client, issue, body):
 
 
 def show(db, top=15):
-    rows = db.execute("""SELECT t.number, t.score, t.clarity, t.difficulty, t.needs_decision,
-        t.area, t.summary, t.first_step, t.has_pr, t.pr_refs, i.url, i.title
-        FROM triage t LEFT JOIN items i ON i.kind='issue' AND i.number=t.number
-        WHERE t.has_pr=0 AND i.state='open'
-        ORDER BY t.score DESC, t.difficulty ASC LIMIT ?""", (top,)).fetchall()
-    print(f"\n== TOP CANDIDATES (no open PR yet) ==")
-    for n, score, cl, df, nd, area, summ, step, has_pr, refs, url, title in rows:
-        flag = "  (needs maintainer decision)" if nd else ""
-        print(f"\n#{n} score {score}/10 | clarity {cl}/5 | difficulty {df}/5 | {area}{flag}")
+    base = """SELECT t.number, t.score, t.clarity, t.difficulty, t.area, t.summary,
+        t.first_step, t.pr_refs, i.url, i.title
+        FROM triage t JOIN items i ON i.kind='issue' AND i.number=t.number
+        WHERE i.state='open' AND t.has_pr={} ORDER BY t.score DESC, t.difficulty ASC LIMIT ?"""
+    free = db.execute(base.format(0), (top,)).fetchall()
+    print("\n== NO OPEN PR - AVAILABLE ==")
+    for n, score, cl, df, area, summ, step, refs, url, title in free:
+        note = f"  (earlier PR: {refs})" if refs else ""
+        print(f"\n#{n} [NO OPEN PR] score {score}/10 | clarity {cl}/5 | difficulty {df}/5 | {area}{note}")
         print(f"  {title}\n  {summ}\n  Start: {step}\n  {url}")
-    skipped = db.execute("SELECT COUNT(*) FROM triage WHERE has_pr=1").fetchone()[0]
-    print(f"\n{skipped} triaged issue(s) already have an open PR and are hidden.")
+    taken = db.execute(base.format(1), (50,)).fetchall()
+    print(f"\n== ALREADY HAS AN OPEN PR ({len(taken)}) ==")
+    for n, score, cl, df, area, summ, step, refs, url, title in taken:
+        sc = f"score {score}/10" if score else "not scored (skipped, PR already open)"
+        print(f"  #{n} [PR OPEN: {refs}] {sc} | difficulty {df}/5\n      {title}\n      {url}")
+
+
+def recheck(db):
+    rows = db.execute("""SELECT t.number FROM triage t JOIN items i
+        ON i.kind='issue' AND i.number=t.number WHERE i.state='open'""").fetchall()
+    print(f"Rechecking PR status for {len(rows)} issue(s)...")
+    for (n,) in rows:
+        try:
+            refs = find_prs(n)
+        except SystemExit as e:
+            print(f"  #{n} failed: {e}")
+            continue
+        has_open = int(any(st == "open" for _, st in refs))
+        db.execute("UPDATE triage SET has_pr=?, pr_refs=? WHERE number=?", (has_open, pr_text(refs), n))
+        db.commit()
+        print(f"  #{n}: {pr_text(refs) or 'no PR found'}")
+        time.sleep(2.5)
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--limit", type=int, default=15)
     ap.add_argument("--show", action="store_true")
+    ap.add_argument("--recheck", action="store_true", help="refresh PR status, no Gemini")
     args = ap.parse_args()
 
     load_env()
     db = init_db()
     init_triage(db)
+    if args.recheck:
+        recheck(db)
+        show(db)
+        return
     if args.show:
         show(db)
         return
@@ -108,19 +152,19 @@ def main():
         n = issue["number"]
         try:
             detail, _ = request(f"{API}/repos/{REPO}/issues/{n}")
-            refs = linked_prs(n)
-            if refs:
+            refs = find_prs(n)
+            if any(st == 'open' for _, st in refs):
                 db.execute("INSERT OR REPLACE INTO triage VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-                           (n, 0, 0, 0, 0, "", "has open PR", "", 1, ",".join(refs),
+                           (n, 0, 0, 0, 0, "", "has open PR", "", 1, pr_text(refs),
                             datetime.now(timezone.utc).isoformat()))
                 db.commit()
-                print(f"  [{i}/{len(todo)}] #{n} skipped - open PR {', '.join(refs)}")
+                print(f"  [{i}/{len(todo)}] #{n} skipped - PR {pr_text(refs)}")
                 continue
             r = ask_gemini(client, issue, detail.get("body") or "")
             db.execute("INSERT OR REPLACE INTO triage VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                        (n, int(r["score"]), int(r["clarity"]), int(r["difficulty"]),
                         int(bool(r["needs_maintainer_decision"])), str(r["area"]),
-                        str(r["summary"]), str(r["first_step"]), 0, "",
+                        str(r["summary"]), str(r["first_step"]), 0, pr_text(refs),
                         datetime.now(timezone.utc).isoformat()))
             db.commit()
             print(f"  [{i}/{len(todo)}] #{n} score {r['score']}/10")
